@@ -1,0 +1,10 @@
+{
+  "id": "roam-stack-sidebar",
+  "name": "Roam Stack Sidebar",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "A stacking sidebar that lets you open multiple notes vertically, like Roam Research.",
+  "author": "Patrick Latini",
+  "authorUrl": "https://github.com/rick8pat",
+  "isDesktopOnly": true
+}

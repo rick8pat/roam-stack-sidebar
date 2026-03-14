@@ -22,53 +22,45 @@ interface StackNote {
   component: Component | null;
   noteEl: HTMLElement | null;
   contentEl: HTMLElement | null;
+  // null  = preview mode; non-null = edit mode (single source of truth)
+  editLeaf: WorkspaceLeaf | null;
 }
 
-// ─── Custom View: renders multiple notes vertically in a scrollable stack ───
+// ─── Custom View ───
 
 class RoamStackView extends ItemView {
   plugin: RoamStackPlugin;
   notes: StackNote[] = [];
   scrollContainer!: HTMLElement;
 
+  // Per-note debounce timers for external file-change refresh
+  private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   constructor(leaf: WorkspaceLeaf, plugin: RoamStackPlugin) {
     super(leaf);
     this.plugin = plugin;
   }
 
-  getViewType(): string {
-    return VIEW_TYPE_ROAM_STACK;
-  }
-
-  getDisplayText(): string {
-    return "Stack";
-  }
-
-  getIcon(): string {
-    return "layers";
-  }
+  getViewType() { return VIEW_TYPE_ROAM_STACK; }
+  getDisplayText() { return "Stack"; }
+  getIcon() { return "layers"; }
 
   async onOpen(): Promise<void> {
     this.contentEl.empty();
     this.contentEl.addClass("roam-stack-container");
-
-    // Action buttons in the view header
     this.addAction("trash-2", "Clear all notes", () => this.clearAll());
-
     this.scrollContainer = this.contentEl.createDiv({ cls: "roam-stack-scroll" });
     this.renderEmptyState();
   }
 
   async onClose(): Promise<void> {
-    for (const note of this.notes) {
-      if (note.component) {
-        this.removeChild(note.component);
-      }
-    }
+    for (const timer of this.refreshTimers.values()) clearTimeout(timer);
+    this.refreshTimers.clear();
+    for (const note of this.notes) await this.teardownNote(note);
     this.notes = [];
   }
 
-  // ─── State persistence (survives Obsidian restart) ───
+  // ─── State persistence ───
 
   getState(): Record<string, unknown> {
     return { notePaths: this.notes.map((n) => n.path) };
@@ -79,9 +71,7 @@ class RoamStackView extends ItemView {
     if (state && Array.isArray(state.notePaths)) {
       for (const path of state.notePaths) {
         const file = this.app.vault.getAbstractFileByPath(path as string);
-        if (file instanceof TFile) {
-          await this.addNote(file, false);
-        }
+        if (file instanceof TFile) await this.addNote(file, false);
       }
     }
   }
@@ -89,7 +79,6 @@ class RoamStackView extends ItemView {
   // ─── Stack operations ───
 
   async addNote(file: TFile, scroll = true): Promise<void> {
-    // If already in stack, scroll to it and flash
     const existing = this.notes.find((n) => n.path === file.path);
     if (existing && existing.noteEl) {
       if (scroll) {
@@ -100,16 +89,12 @@ class RoamStackView extends ItemView {
       return;
     }
 
-    // Remove empty state placeholder
-    const emptyEl = this.scrollContainer.querySelector(".roam-stack-empty");
-    if (emptyEl) emptyEl.remove();
+    this.scrollContainer.querySelector(".roam-stack-empty")?.remove();
 
     const noteData: StackNote = {
-      file,
-      path: file.path,
-      component: null,
-      noteEl: null,
-      contentEl: null,
+      file, path: file.path,
+      component: null, noteEl: null, contentEl: null,
+      editLeaf: null,
     };
     this.notes.push(noteData);
     await this.renderNote(noteData);
@@ -118,51 +103,62 @@ class RoamStackView extends ItemView {
       noteData.noteEl.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
-    // Save state so it persists
     this.app.workspace.requestSaveLayout();
   }
 
-  removeNote(path: string): void {
+  async removeNote(path: string): Promise<void> {
     const index = this.notes.findIndex((n) => n.path === path);
     if (index === -1) return;
 
     const note = this.notes[index];
-    if (note.component) {
-      this.removeChild(note.component);
-    }
-    if (note.noteEl) {
-      note.noteEl.remove();
-    }
+    this.cancelRefresh(path);
+    await this.teardownNote(note);
+    note.noteEl?.remove();
     this.notes.splice(index, 1);
 
-    if (this.notes.length === 0) {
-      this.renderEmptyState();
-    }
-
+    if (this.notes.length === 0) this.renderEmptyState();
     this.app.workspace.requestSaveLayout();
   }
 
-  clearAll(): void {
-    for (const note of this.notes) {
-      if (note.component) {
-        this.removeChild(note.component);
-      }
-    }
+  async clearAll(): Promise<void> {
+    for (const path of this.notes.map((n) => n.path)) this.cancelRefresh(path);
+    for (const note of this.notes) await this.teardownNote(note);
     this.notes = [];
     this.scrollContainer.empty();
     this.renderEmptyState();
     this.app.workspace.requestSaveLayout();
   }
 
+  /** Cancel any pending debounced refresh for a given path. */
+  private cancelRefresh(path: string): void {
+    const timer = this.refreshTimers.get(path);
+    if (timer) { clearTimeout(timer); this.refreshTimers.delete(path); }
+  }
+
+  /** Unload the render component and detach any active edit leaf. */
+  private async teardownNote(note: StackNote): Promise<void> {
+    if (note.editLeaf) await this.detachEditLeaf(note);
+    if (note.component) { this.removeChild(note.component); note.component = null; }
+  }
+
+  /**
+   * Unload the current preview component and clear the content area.
+   * Call this before re-rendering or switching to edit mode.
+   */
+  private clearPreviewComponent(noteData: StackNote): void {
+    if (noteData.component) {
+      this.removeChild(noteData.component);
+      noteData.component = null;
+    }
+    noteData.contentEl?.empty();
+  }
+
   // ─── Rendering ───
 
   renderEmptyState(): void {
-    const emptyEl = this.scrollContainer.createDiv({ cls: "roam-stack-empty" });
-    emptyEl.createEl("p", { text: "No notes in stack." });
-    emptyEl.createEl("p", {
-      cls: "roam-stack-empty-hint",
-      text: "Use the ribbon icon or command palette to add notes.",
-    });
+    const el = this.scrollContainer.createDiv({ cls: "roam-stack-empty" });
+    el.createEl("p", { text: "No notes in stack." });
+    el.createEl("p", { cls: "roam-stack-empty-hint", text: "Use the ribbon icon or command palette to add notes." });
   }
 
   async renderNote(noteData: StackNote): Promise<void> {
@@ -171,7 +167,7 @@ class RoamStackView extends ItemView {
     const noteEl = this.scrollContainer.createDiv({ cls: "roam-stack-note" });
     noteData.noteEl = noteEl;
 
-    // ── Header bar ──
+    // ── Header ──
     const headerEl = noteEl.createDiv({ cls: "roam-stack-note-header" });
 
     const titleEl = headerEl.createEl("span", {
@@ -180,64 +176,110 @@ class RoamStackView extends ItemView {
     });
     titleEl.setAttribute("title", file.path);
     titleEl.addEventListener("click", () => {
-      // Open the note in the main editor area
       this.app.workspace.getLeaf(false).openFile(file);
     });
 
-    const closeBtn = headerEl.createDiv({ cls: "roam-stack-note-close" });
+    const editBtn = headerEl.createDiv({ cls: "roam-stack-note-action roam-stack-edit-btn" });
+    this.setEditButton(editBtn, false);
+    editBtn.addEventListener("click", () => this.toggleEdit(noteData));
+
+    const closeBtn = headerEl.createDiv({ cls: "roam-stack-note-action" });
     setIcon(closeBtn, "x");
     closeBtn.setAttribute("aria-label", "Remove from stack");
-    closeBtn.addEventListener("click", () => {
-      this.removeNote(file.path);
-    });
+    closeBtn.addEventListener("click", () => this.removeNote(file.path));
 
     // ── Content area ──
-    // These classes replicate Obsidian's reading-view container so the
-    // theme + core CSS style lists, callouts, embeds, tags, etc.
-    const contentEl = noteEl.createDiv({
+    noteData.contentEl = noteEl.createDiv({ cls: "roam-stack-note-content" });
+
+    await this.renderNoteContent(noteData);
+  }
+
+  // ─── Preview rendering ───
+
+  async renderNoteContent(noteData: StackNote): Promise<void> {
+    const { file, contentEl } = noteData;
+    if (!contentEl) return;
+
+    this.clearPreviewComponent(noteData);
+
+    // Recreate Obsidian's reading-view DOM hierarchy exactly so every
+    // theme / core CSS selector matches a normal reading-view leaf:
+    //   .markdown-reading-view
+    //     .markdown-preview-view  (+ standard classes)
+    //       .markdown-preview-sizer  ← content renders here
+    const readingViewEl = contentEl.createDiv({ cls: "markdown-reading-view" });
+    const previewEl = readingViewEl.createDiv({
       cls: [
-        "roam-stack-note-content",
         "markdown-preview-view",
         "markdown-rendered",
         "show-indentation-guide",
         "allow-fold-lists",
         "allow-fold-headings",
         "node-insert-event",
+        "is-readable-line-width",
       ].join(" "),
     });
-    noteData.contentEl = contentEl;
-
-    await this.renderNoteContent(noteData);
-  }
-
-  async renderNoteContent(noteData: StackNote): Promise<void> {
-    const { file, contentEl } = noteData;
-    if (!contentEl) return;
-
-    // Clean up previous render component
-    if (noteData.component) {
-      this.removeChild(noteData.component);
-    }
-    contentEl.empty();
+    const sizerEl = previewEl.createDiv({
+      cls: "markdown-preview-sizer markdown-preview-section",
+    });
 
     const comp = new Component();
     noteData.component = comp;
     this.addChild(comp);
 
+    // ── Try embed registry first (same engine as ![[note]] transclusions) ──
+    // Gives full fidelity: properties, interactive checkboxes, Dataview,
+    // nested embeds, canvas, etc.
+    // app.embedRegistry is an internal Obsidian API (not in public types).
+    const embedCreator = (this.app as any).embedRegistry?.getEmbedCreator?.(file);
+
+    if (embedCreator) {
+      try {
+        const embed = embedCreator(
+          {
+            app: this.app,
+            linktext: file.path,
+            sourcePath: file.path,
+            file,
+            owner: comp,
+            containerEl: sizerEl,
+            depth: 0,
+            displayMode: true,
+            showInline: false,
+          },
+          file,
+          ""
+        );
+
+        if (embed) {
+          comp.addChild(embed);
+          if (embed.containerEl && embed.containerEl.parentElement !== sizerEl) {
+            sizerEl.appendChild(embed.containerEl);
+          }
+          await embed.loadFile?.();
+          this.interceptLinks(embed.containerEl ?? sizerEl, file);
+          return;
+        }
+      } catch (e) {
+        console.warn("Roam Stack: embedRegistry failed, falling back to MarkdownRenderer", e);
+      }
+    }
+
+    // ── Fallback: MarkdownRenderer.render ──
     try {
       const markdown = await this.app.vault.cachedRead(file);
-      await MarkdownRenderer.render(this.app, markdown, contentEl, file.path, comp);
+      await MarkdownRenderer.render(this.app, markdown, sizerEl, file.path, comp);
     } catch (e) {
-      contentEl.createEl("p", {
-        cls: "roam-stack-render-error",
-        text: "Could not render note content.",
-      });
+      sizerEl.createEl("p", { cls: "roam-stack-render-error", text: "Could not render note content." });
       console.error("Roam Stack: render error", e);
       return;
     }
 
-    // Override internal link clicks → add to stack instead of navigating
-    contentEl.querySelectorAll("a.internal-link").forEach((linkEl) => {
+    this.interceptLinks(sizerEl, file);
+  }
+
+  private interceptLinks(container: HTMLElement, sourceFile: TFile): void {
+    container.querySelectorAll("a.internal-link").forEach((linkEl) => {
       linkEl.addEventListener("click", (evt: Event) => {
         evt.preventDefault();
         evt.stopPropagation();
@@ -245,7 +287,7 @@ class RoamStackView extends ItemView {
         const href = anchor.getAttribute("data-href") || anchor.getAttribute("href");
         if (!href) return;
 
-        const destFile = this.app.metadataCache.getFirstLinkpathDest(href, file.path);
+        const destFile = this.app.metadataCache.getFirstLinkpathDest(href, sourceFile.path);
         if (destFile) {
           this.addNote(destFile);
         } else {
@@ -255,42 +297,122 @@ class RoamStackView extends ItemView {
     });
   }
 
-  async refreshNote(path: string): Promise<void> {
-    const noteData = this.notes.find((n) => n.path === path);
-    if (!noteData) return;
+  // ─── Inline edit mode ───
 
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile)) {
-      this.removeNote(path);
-      return;
+  async toggleEdit(noteData: StackNote): Promise<void> {
+    const editBtn = noteData.noteEl?.querySelector<HTMLElement>(".roam-stack-edit-btn");
+    const enteringEdit = noteData.editLeaf === null;
+
+    if (enteringEdit) {
+      noteData.noteEl?.addClass("roam-stack-note--editing");
+      this.setEditButton(editBtn ?? null, true);
+      await this.showEditMode(noteData);
+    } else {
+      noteData.noteEl?.removeClass("roam-stack-note--editing");
+      this.setEditButton(editBtn ?? null, false);
+      await this.detachEditLeaf(noteData);
+      await this.renderNoteContent(noteData);
     }
-    noteData.file = file;
-    await this.renderNoteContent(noteData);
+  }
+
+  /** Update the edit button's icon and aria-label to reflect current mode. */
+  private setEditButton(btn: HTMLElement | null, isEditing: boolean): void {
+    if (!btn) return;
+    setIcon(btn, isEditing ? "eye" : "pencil");
+    btn.setAttribute("aria-label", isEditing ? "Switch to preview" : "Edit note");
+  }
+
+  async showEditMode(noteData: StackNote): Promise<void> {
+    const { file, contentEl } = noteData;
+    if (!contentEl) return;
+
+    this.clearPreviewComponent(noteData);
+
+    // When the user clicks our edit button, the SIDEBAR leaf is active — not
+    // the main note. We must fetch the main workspace's most-recent leaf via
+    // rootSplit (internal API) before creating the ghost tab, so we restore
+    // the correct leaf afterwards instead of accidentally "restoring" the sidebar.
+    const rootSplit = (this.app.workspace as any).rootSplit;
+    const prevMainLeaf: WorkspaceLeaf | null = rootSplit
+      ? (this.app.workspace.getMostRecentLeaf as Function)(rootSplit)
+      : this.app.workspace.getMostRecentLeaf();
+
+    // Create the ghost leaf and — synchronously, before any repaint — hide its
+    // chrome and switch the main workspace back to prevMainLeaf.
+    // We keep containerEl in the DOM (not detached) so openFile initialises
+    // correctly; detaching it caused openFile to fall back to the active leaf.
+    const editLeaf = this.app.workspace.getLeaf("tab");
+    editLeaf.containerEl.style.display = "none";
+    // leaf.tabHeaderEl is an internal Obsidian property (not in public types)
+    const tabHeader = (editLeaf as any).tabHeaderEl as HTMLElement | undefined;
+    if (tabHeader) tabHeader.style.display = "none";
+    if (prevMainLeaf) this.app.workspace.revealLeaf(prevMainLeaf);
+
+    await editLeaf.openFile(file, { state: { mode: "source" } });
+    noteData.editLeaf = editLeaf;
+
+    const view = editLeaf.view as MarkdownView;
+    contentEl.appendChild(view.contentEl);
+    contentEl.addClass("roam-stack-note-content--editing");
+  }
+
+  /**
+   * Return the editor's contentEl to its leaf, then detach and destroy the leaf.
+   * Must be called before re-rendering preview or removing the card.
+   */
+  private async detachEditLeaf(noteData: StackNote): Promise<void> {
+    const { editLeaf, contentEl } = noteData;
+    if (!editLeaf) return;
+
+    const view = editLeaf.view as MarkdownView;
+
+    // Restore contentEl to its leaf before detaching so view.onunload can
+    // cleanly tear down the CM6 editor without leaving orphaned DOM nodes.
+    view.containerEl.appendChild(view.contentEl);
+
+    // detach() destroys the view, removes the leaf from the workspace,
+    // and cleans up the (still-hidden) ghost tab entirely.
+    editLeaf.detach();
+    noteData.editLeaf = null;
+
+    contentEl?.removeClass("roam-stack-note-content--editing");
+  }
+
+  // ─── Refresh on external file change ───
+
+  refreshNote(path: string): void {
+    const noteData = this.notes.find((n) => n.path === path);
+    // Don't clobber the active editor; skip if not in stack
+    if (!noteData || noteData.editLeaf !== null) return;
+
+    // Debounce: wait for rapid writes (auto-save, batch edits) to settle
+    this.cancelRefresh(path);
+    this.refreshTimers.set(path, setTimeout(() => {
+      this.refreshTimers.delete(path);
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) { this.removeNote(path); return; }
+      noteData.file = file;
+      this.renderNoteContent(noteData).catch(console.error);
+    }, 300));
   }
 }
 
-// ─── Plugin: registers view, commands, and vault event listeners ───
+// ─── Plugin ───
 
 export default class RoamStackPlugin extends Plugin {
   async onload(): Promise<void> {
-    // Register the custom stacking view
     this.registerView(VIEW_TYPE_ROAM_STACK, (leaf) => new RoamStackView(leaf, this));
 
-    // Ribbon icon
     this.addRibbonIcon("layers", "Add note to stack sidebar", () => {
       this.addCurrentNoteToStack().catch(console.error);
     });
 
-    // Command: add current note
     this.addCommand({
       id: "add-current-note-to-stack",
       name: "Add current note to stack sidebar",
-      callback: () => {
-        this.addCurrentNoteToStack().catch(console.error);
-      },
+      callback: () => this.addCurrentNoteToStack().catch(console.error),
     });
 
-    // Command: add link under cursor
     this.addCommand({
       id: "add-link-under-cursor-to-stack",
       name: "Add link under cursor to stack sidebar",
@@ -299,27 +421,18 @@ export default class RoamStackPlugin extends Plugin {
       },
     });
 
-    // Command: clear stack
     this.addCommand({
       id: "clear-stack-sidebar",
       name: "Clear all notes from stack sidebar",
-      callback: () => {
-        const view = this.getStackView();
-        if (view) view.clearAll();
-      },
+      callback: () => this.getStackView()?.clearAll(),
     });
 
-    // Live-update notes in the stack when their source file changes
     this.registerEvent(
       this.app.vault.on("modify", (file: TAbstractFile) => {
-        if (file instanceof TFile) {
-          const view = this.getStackView();
-          if (view) view.refreshNote(file.path);
-        }
+        if (file instanceof TFile) this.getStackView()?.refreshNote(file.path);
       })
     );
 
-    // Keep paths in sync when files are renamed
     this.registerEvent(
       this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
         const view = this.getStackView();
@@ -334,11 +447,9 @@ export default class RoamStackPlugin extends Plugin {
       })
     );
 
-    // Remove notes whose files are deleted
     this.registerEvent(
       this.app.vault.on("delete", (file: TAbstractFile) => {
-        const view = this.getStackView();
-        if (view) view.removeNote(file.path);
+        this.getStackView()?.removeNote(file.path);
       })
     );
   }
@@ -346,8 +457,6 @@ export default class RoamStackPlugin extends Plugin {
   onunload(): void {
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_ROAM_STACK);
   }
-
-  // ─── Helpers ───
 
   getStackView(): RoamStackView | null {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_ROAM_STACK);
@@ -360,7 +469,6 @@ export default class RoamStackPlugin extends Plugin {
       this.app.workspace.revealLeaf(existing.leaf);
       return existing;
     }
-
     const leaf = this.app.workspace.getRightLeaf(false);
     if (!leaf) throw new Error("Could not create sidebar leaf");
     await leaf.setViewState({ type: VIEW_TYPE_ROAM_STACK, active: true });
@@ -375,48 +483,36 @@ export default class RoamStackPlugin extends Plugin {
       return;
     }
     const view = await this.ensureStackView();
-    if (view && view.addNote) {
-      await view.addNote(file);
-    }
+    await view.addNote(file);
   }
 
   async addLinkUnderCursorToStack(editor: Editor, editorView: MarkdownView): Promise<void> {
     const cursor = editor.getCursor();
     const line = editor.getLine(cursor.line);
-
     const linkText = this.getWikiLinkAtPosition(line, cursor.ch);
     if (!linkText) {
       new Notice("No wikilink under cursor.");
       return;
     }
-
     const sourcePath = editorView.file?.path;
     if (!sourcePath) return;
-
     const destFile = this.app.metadataCache.getFirstLinkpathDest(linkText, sourcePath);
     if (!destFile) {
       new Notice(`Could not resolve link: ${linkText}`);
       return;
     }
-
     const view = await this.ensureStackView();
-    if (view && view.addNote) {
-      await view.addNote(destFile);
-    }
+    await view.addNote(destFile);
   }
 
   getWikiLinkAtPosition(line: string, ch: number): string | null {
     const start = line.lastIndexOf("[[", ch);
     if (start === -1) return null;
-
     const end = line.indexOf("]]", ch);
     if (end === -1 || end <= start) return null;
-
     const inside = line.substring(start + 2, end);
     if (!inside.trim()) return null;
-
     const pipeIndex = inside.indexOf("|");
-    const target = pipeIndex === -1 ? inside : inside.substring(0, pipeIndex);
-    return target.trim();
+    return (pipeIndex === -1 ? inside : inside.substring(0, pipeIndex)).trim();
   }
 }

@@ -53,7 +53,8 @@
   text-decoration: underline;
 }
 
-.roam-stack-note-close {
+/* Action buttons (edit, close) */
+.roam-stack-note-action {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -61,56 +62,55 @@
   color: var(--text-muted);
   border-radius: var(--radius-s);
   padding: 2px;
-  margin-left: 6px;
+  margin-left: 4px;
   flex-shrink: 0;
 }
 
-.roam-stack-note-close:hover {
+.roam-stack-note-action:hover {
   color: var(--text-normal);
   background-color: var(--background-modifier-hover);
 }
 
-.roam-stack-note-close svg {
+.roam-stack-note-action svg {
   width: 14px;
   height: 14px;
 }
 
 /* ─── Content area ───
-   The container carries .markdown-preview-view, .markdown-rendered,
-   .show-indentation-guide, .allow-fold-lists, .allow-fold-headings,
-   and .node-insert-event so Obsidian's core + theme CSS fully applies
-   (lists, callouts, checkboxes, embeds, tags, code blocks, tables,
-   indentation guides, collapse indicators, etc.).
-   We only override what's needed for sidebar fit. */
+   We use a plain wrapper and recreate Obsidian's exact reading-view DOM
+   hierarchy inside it so every theme / core CSS selector matches exactly
+   as it would in a normal reading-view leaf:
+
+     .roam-stack-note-content
+       .markdown-reading-view
+         .markdown-preview-view  (+ standard classes)
+           .markdown-preview-sizer  ← actual rendered content goes here   */
 
 .roam-stack-note-content {
+  /* Plain wrapper — no extra padding; handled by inner layers. */
+}
+
+/* Let the reading view scroll naturally inside the card */
+.roam-stack-note-content .markdown-reading-view {
+  overflow: visible;
+}
+
+/* Remove the readable line-width cap so content fills the sidebar */
+.roam-stack-note-content .markdown-preview-view {
+  max-width: unset !important;
   padding: 10px 14px 14px;
 }
 
-/* Don't constrain readable line width inside the sidebar */
-.roam-stack-note-content.markdown-preview-view {
-  max-width: unset;
-  padding: 10px 14px 14px;
-}
-
-.roam-stack-note-content.markdown-preview-view .markdown-preview-sizer {
-  max-width: unset;
+.roam-stack-note-content .markdown-preview-sizer {
+  max-width: unset !important;
   width: 100%;
-  min-height: unset;
+  min-height: unset !important;
+  padding-bottom: 0 !important;
 }
 
 /* Ensure list items have relative positioning for indent guides + bullets */
-.roam-stack-note-content.markdown-rendered li {
+.roam-stack-note-content .markdown-rendered li {
   position: relative;
-}
-
-/* Tighten first/last child margins */
-.roam-stack-note-content > *:first-child {
-  margin-top: 0;
-}
-
-.roam-stack-note-content > *:last-child {
-  margin-bottom: 0;
 }
 
 /* ─── Flash animation (when scrolling to an already-open note) ─── */
@@ -120,7 +120,7 @@
 }
 
 @keyframes roam-stack-flash-anim {
-  0%   { background-color: var(--text-accent); }
+  0%   { background-color: var(--color-accent); }
   100% { background-color: transparent; }
 }
 
@@ -142,6 +142,33 @@
 
 .roam-stack-empty-hint {
   font-size: var(--font-ui-smaller);
+}
+
+/* ─── Embedded editor (edit mode) ─── */
+
+/* The transplanted MarkdownView contentEl needs to fill the card and
+   look like a normal editor — not a floating leaf. */
+.roam-stack-note-content--editing {
+  display: flex;
+  flex-direction: column;
+}
+
+.roam-stack-note-content--editing .view-content {
+  flex: 1;
+  min-height: 200px;
+  overflow: visible;
+}
+
+/* Remove leaf-specific chrome that looks odd inside the card */
+.roam-stack-note-content--editing .markdown-source-view,
+.roam-stack-note-content--editing .cm-editor {
+  height: auto !important;
+  min-height: 200px;
+}
+
+/* Accent the edit button while editing is active */
+.roam-stack-note--editing .roam-stack-edit-btn {
+  color: var(--color-accent);
 }
 
 /* ─── Render error ─── */
